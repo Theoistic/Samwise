@@ -1,0 +1,26 @@
+[package]
+name = "samwise-cli"
+description = "Command-line SuperBPE tokenizer: train, encode, decode, inspect, evaluate, and export to Hugging Face format."
+readme = "../../README.md"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories = ["command-line-utilities", "text-processing"]
+
+[[bin]]
+name = "samwise"
+path = "src/main.rs"
+
+[dependencies]
+samwise.workspace = true
+anyhow.workspace = true
+serde_json.workspace = true
+rayon.workspace = true
+clap = { version = "4", features = ["derive", "wrap_help"] }
+indicatif = "0.17"
+tokenizers = { version = "0.23", default-features = false, features = ["fancy-regex"] }
+serde_yaml = "0.9"

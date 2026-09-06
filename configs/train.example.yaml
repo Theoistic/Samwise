@@ -1,0 +1,66 @@
+# Example `samwise train --config configs/train.example.yaml`.
+# Every key is optional; CLI flags override anything set here. Relative paths
+# are resolved from this file's directory.
+
+# Input files: JSONL ({"text": ...}, ShareGPT `conversations`, OpenAI
+# `messages`) or plain text, one document per line. A single string or a list.
+corpus:
+  - ../data/math.jsonl
+  - ../data/poetry.jsonl
+field: text                     # JSON key holding the text of plain records
+
+# Outputs. `out` writes the compact .samwise file; `hf` additionally exports
+# tokenizer.json + tokenizer_config.json for Hugging Face / transformers / PyTorch.
+out: ../tokenizers/mixed-32k.samwise
+hf: ../tokenizers/mixed-32k-hf
+
+# Corpus budget and how to fill it. `head` takes the first N MB (only safe for
+# shuffled data), `uniform` samples every document with equal probability,
+# `coverage` keeps a uniform sample plus the documents richest in rare words.
+# Run `samwise analyze -c <files>` to see which one the data needs.
+max_bytes_mb: 500
+sample: coverage
+rare_fraction: 0.3              # coverage only: budget share for rare-word documents
+dedup: true                     # drop exact-duplicate documents
+seed: 42
+
+# Vocabulary. `vocab_size` is the final size, special tokens included.
+vocab_size: 32768
+transition: 0.8                 # <=1: fraction of the BPE vocab; >1: absolute; 1.0 = plain BPE
+min_frequency: 2
+max_token_length: 128           # bytes; 0 = unlimited
+max_superword_words: 3          # 0 = unlimited
+pad_to_multiple_of: 64          # round up; extra slots become <|RESERVED_n|>
+# Pre-tokenizer preset: `default` (GPT-4o-style split, digits in groups of 3),
+# `cl100k` (GPT-4-style English contractions), `single-digit` (one digit per
+# token, better for arithmetic). `subword_regex` / `superword_regex` override it.
+pretok: default
+
+# Special tokens, in id order (they sit right after the BPE tokens). Or
+# `specials_file:` pointing at a text file (one per line) or a Hugging Face
+# tokenizer_config.json.
+special_tokens:
+  - "<|unk|>"
+  - "<|pad|>"
+  - "<|bos|>"
+  - "<|eos|>"
+  - "<|system|>"
+  - "<|user|>"
+  - "<|assistant|>"
+  - "<|end|>"
+bos: "<|bos|>"
+eos: "<|eos|>"
+pad: "<|pad|>"
+unk: "<|unk|>"
+
+# Chat template, inline or from a file (the file wins). Exported into
+# tokenizer_config.json so `AutoTokenizer.apply_chat_template` works.
+chat_template: |
+  {{ bos_token }}
+  {%- for m in messages -%}
+    <|{{ m['role'] }}|>{{ m['content'] | trim }}<|end|>
+  {%- endfor -%}
+  {%- if add_generation_prompt -%}<|assistant|>{%- endif -%}
+# chat_template_file: chat_template.jinja
+
+threads: 0                      # 0 = all cores

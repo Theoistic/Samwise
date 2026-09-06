@@ -1,0 +1,12 @@
+target/
+*.samwise
+*.jsonl
+!tests/fixtures/*.jsonl
+.claude/
+.vs/
+.vscode/
+.idea/
+*.log
+*.tmp
+.DS_Store
+Thumbs.db

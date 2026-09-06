@@ -1,0 +1,106 @@
+# On a version tag (v0.1.0, v1.2.3, ...): build the `samwise` CLI for each
+# platform, attach the archives to a GitHub Release (this is what install.sh /
+# install.ps1 download), and publish both crates to crates.io when the
+# CARGO_REGISTRY_TOKEN repository secret is set.
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch: {}
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest,  target: x86_64-unknown-linux-gnu,  archive: tar.gz }
+          - { os: ubuntu-latest,  target: aarch64-unknown-linux-gnu, archive: tar.gz, cross: true }
+          - { os: macos-latest,   target: aarch64-apple-darwin,      archive: tar.gz }
+          - { os: macos-latest,   target: x86_64-apple-darwin,       archive: tar.gz }
+          - { os: windows-latest, target: x86_64-pc-windows-msvc,    archive: zip }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+      - name: Install cross
+        if: matrix.cross
+        run: cargo install cross --locked
+      - name: Build
+        shell: bash
+        run: |
+          if [ "${{ matrix.cross }}" = "true" ]; then
+            cross build --release -p samwise-cli --target ${{ matrix.target }}
+          else
+            cargo build --release -p samwise-cli --target ${{ matrix.target }}
+          fi
+      - name: Package
+        id: pkg
+        shell: bash
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          name="samwise-${version}-${{ matrix.target }}"
+          mkdir -p "dist/$name"
+          cp README.md LICENSE "dist/$name/"
+          if [ "${{ matrix.archive }}" = "zip" ]; then
+            cp "target/${{ matrix.target }}/release/samwise.exe" "dist/$name/"
+            (cd dist && 7z a -tzip "$name.zip" "$name" > /dev/null)
+            echo "asset=dist/$name.zip" >> "$GITHUB_OUTPUT"
+          else
+            cp "target/${{ matrix.target }}/release/samwise" "dist/$name/"
+            tar -C dist -czf "dist/$name.tar.gz" "$name"
+            echo "asset=dist/$name.tar.gz" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target }}
+          path: ${{ steps.pkg.outputs.asset }}
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: assets
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: assets/*
+          generate_release_notes: true
+
+  publish:
+    name: publish to crates.io
+    needs: build
+    runs-on: ubuntu-latest
+    env:
+      CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Check the tag matches the crate version
+        shell: bash
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          crate="$(cargo metadata --no-deps --format-version 1 | grep -o '"name":"samwise","version":"[^"]*"' | sed -E 's/.*"version":"([^"]+)"/\1/')"
+          [ "$version" = "$crate" ] || { echo "tag v$version != Cargo version $crate"; exit 1; }
+      - name: Publish samwise
+        if: env.CARGO_REGISTRY_TOKEN != ''
+        run: cargo publish -p samwise
+      - name: Publish samwise-cli
+        if: env.CARGO_REGISTRY_TOKEN != ''
+        run: cargo publish -p samwise-cli
+      - name: Skipped
+        if: env.CARGO_REGISTRY_TOKEN == ''
+        run: echo "CARGO_REGISTRY_TOKEN is not set; skipping crates.io publish"

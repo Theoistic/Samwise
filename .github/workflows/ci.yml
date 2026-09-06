@@ -1,0 +1,53 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - name: Format
+        run: cargo fmt --all --check
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Test
+        run: cargo test --workspace
+      - name: Example
+        run: cargo run -p samwise --example basic
+      - name: CLI smoke test
+        shell: bash
+        run: |
+          printf '{"text":"the quick brown fox jumps over the lazy dog %d"}\n' {1..300} > corpus.jsonl
+          cargo run -p samwise-cli -- analyze -c corpus.jsonl
+          cargo run -p samwise-cli -- train -c corpus.jsonl -o t.samwise --hf hf/ -v 400 --min-frequency 1 --sample coverage --dedup
+          cargo run -p samwise-cli -- info t.samwise
+          echo "the quick brown fox" | cargo run -p samwise-cli -- encode -t t.samwise --format tokens
+          echo "the quick brown fox" | cargo run -p samwise-cli -- encode -t hf/tokenizer.json
+          printf 'corpus: corpus.jsonl\nout: y.samwise\nvocab_size: 400\nmin_frequency: 1\nspecial_tokens: ["<s>", "</s>"]\nbos: "<s>"\neos: "</s>"\n' > t.yaml
+          cargo run -p samwise-cli -- train --config t.yaml --vocab 384
+          cargo run -p samwise-cli -- info y.samwise --specials
+          printf '{"text":"myocardial infarction with tachycardia %d"}\n' {1..300} > med.jsonl
+          cargo run -p samwise-cli -- extend --base t.samwise -c med.jsonl --add 50 --min-frequency 1 -o ext.samwise
+          cargo run -p samwise-cli -- prune -t ext.samwise -c corpus.jsonl -o pruned.samwise
+          cargo run -p samwise-cli -- encode -t t.samwise --specials error "plain text" --add-bos --add-eos --format json
+          cargo run -p samwise-cli -- encode -t t.samwise --dropout 0.2 "the quick brown fox"
+          cargo run -p samwise-cli -- train -c corpus.jsonl -o sd.samwise -v 400 --min-frequency 1 --pretok single-digit
+          printf 'corpus: corpus.jsonl\nout: c.samwise\nvocab_size: 400\nmin_frequency: 1\nchat_template: "{{ bos_token }}{%% for m in messages %%}{{ m.role }}: {{ m.content }}\\n{%% endfor %%}"\n' > c.yaml
+          cargo run -p samwise-cli -- train --config c.yaml
+          echo '[{"role":"user","content":"hi"}]' | cargo run -p samwise-cli -- chat -t c.samwise --ids

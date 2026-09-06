@@ -1,0 +1,39 @@
+[package]
+name = "samwise"
+description = "SuperBPE tokenizer trainer and runtime: learn subword + superword (multi-word) BPE vocabularies, encode/decode, and export to Hugging Face tokenizer.json."
+readme = "../../README.md"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[lib]
+name = "samwise"
+
+[features]
+default = ["chat"]
+# Chat-template rendering (`Model::apply_chat_template`, `Tokenizer::encode_chat`).
+chat = ["dep:minijinja", "dep:minijinja-contrib"]
+
+[dependencies]
+# Byte-level BPE model, pre-tokenizers and decoder. `fancy-regex` (pure Rust)
+# instead of the default `onig` (C build) so the crate compiles anywhere; the
+# SuperBPE pre-tokenizer regex needs lookahead, which fancy-regex supports.
+tokenizers = { version = "0.23", default-features = false, features = ["fancy-regex"] }
+serde.workspace = true
+serde_json.workspace = true
+rayon.workspace = true
+rustc-hash = "2"
+thiserror = "2"
+# Packed-binary container: bincode (positional, no field names) + gzip.
+bincode = "1.3"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+minijinja = { version = "2", optional = true }
+minijinja-contrib = { version = "2", features = ["pycompat"], optional = true }
+
+[dev-dependencies]
+tempfile = "3"
