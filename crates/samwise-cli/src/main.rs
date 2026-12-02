@@ -153,6 +153,11 @@ struct TrainArgs {
     /// Never form a token longer than this many bytes; 0 = unlimited [default: 128].
     #[arg(long)]
     max_token_length: Option<usize>,
+    /// Stage 2 (superwords) learns from at most this many MB of the sampled corpus;
+    /// 0 = all of it [default: 0]. The superword merge loop is serial and scales with
+    /// the number of unique multi-word chunks, so a few GB is plenty.
+    #[arg(long, value_name = "MB")]
+    superword_bytes_mb: Option<u64>,
     /// Never form a token spanning more than this many words; 0 = unlimited [default: 3].
     #[arg(long)]
     max_superword_words: Option<usize>,
@@ -214,6 +219,7 @@ impl TrainArgs {
             max_token_length: self.max_token_length,
             max_superword_words: self.max_superword_words,
             pad_to_multiple_of: self.pad_to_multiple_of,
+            superword_bytes_mb: self.superword_bytes_mb,
             special_tokens: (!self.specials.is_empty()).then(|| self.specials.clone()),
             specials_file: self.specials_file.clone(),
             bos: self.bos.clone(),
@@ -429,8 +435,13 @@ struct ExportArgs {
 
 fn main() {
     let cli = Cli::parse();
-    let quiet =
-        cli.quiet || !std::io::stderr().is_terminal() && std::env::var_os("SAMWISE_PROGRESS").is_none();
+    // --quiet silences everything. Otherwise: bars on a terminal (or when SAMWISE_PROGRESS is set), plain
+    // timestamped lines when stderr is redirected to a file - a log must show the phases and merge counts.
+    let quiet = cli.quiet;
+    PLAIN_PROGRESS.store(
+        !std::io::stderr().is_terminal() && std::env::var_os("SAMWISE_PROGRESS").is_none(),
+        std::sync::atomic::Ordering::Relaxed,
+    );
     let r = match cli.cmd {
         Cmd::Train(a) => cmd_train(a, cli.threads, quiet),
         Cmd::Extend(a) => set_threads(cli.threads).and_then(|_| cmd_extend(a, quiet)),
@@ -461,19 +472,42 @@ fn set_threads(n: Option<usize>) -> Result<()> {
 
 // ── progress ──────────────────────────────────────────────────────────────────
 
-/// Turns library events into stderr progress bars.
+/// Set at startup: stderr is not a terminal, so emit plain lines instead of bars.
+static PLAIN_PROGRESS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn plain() -> bool {
+    PLAIN_PROGRESS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn stamp() -> String {
+    let secs =
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let (h, m, s) = ((secs / 3600) % 24, (secs / 60) % 60, secs % 60);
+    format!("{h:02}:{m:02}:{s:02}Z")
+}
+
+/// Turns library events into stderr progress bars (terminal) or plain log lines (redirected stderr).
 struct Progress {
     quiet: bool,
     bar: Option<ProgressBar>,
+    /// Plain mode: when the current merge loop started and when we last printed a count.
+    loop_start: Option<Instant>,
+    last_report: Option<Instant>,
 }
 
 impl Progress {
     fn new(quiet: bool) -> Self {
-        Self { quiet, bar: None }
+        Self { quiet, bar: None, loop_start: None, last_report: None }
     }
     fn spinner(&mut self, msg: String) {
         self.finish();
         if self.quiet {
+            return;
+        }
+        if plain() {
+            if !msg.is_empty() {
+                eprintln!("[{}] {msg}", stamp());
+            }
             return;
         }
         let pb = ProgressBar::new_spinner();
@@ -489,7 +523,11 @@ impl Progress {
     }
     fn line(&self, s: String) {
         if !self.quiet {
-            eprintln!("  {s}");
+            if plain() {
+                eprintln!("[{}] {s}", stamp());
+            } else {
+                eprintln!("  {s}");
+            }
         }
     }
 }
@@ -502,6 +540,15 @@ impl Reporter for Progress {
                 self.line(s);
             }
             Event::CorpusProgress { bytes, docs } => {
+                if plain() {
+                    // one line per ~2 GB read, so a multi-hour load shows it is moving
+                    let due = self.last_report.is_none_or(|t| t.elapsed().as_secs() >= 60);
+                    if due && !self.quiet {
+                        self.last_report = Some(Instant::now());
+                        eprintln!("[{}] reading corpus: {} MB, {docs} docs", stamp(), bytes / 1_000_000);
+                    }
+                    return;
+                }
                 if self.bar.is_none() {
                     self.spinner(String::new());
                 }
@@ -523,6 +570,12 @@ impl Reporter for Progress {
                 if self.quiet {
                     return;
                 }
+                if plain() {
+                    self.loop_start = Some(Instant::now());
+                    self.last_report = Some(Instant::now());
+                    eprintln!("[{}] {}: learning {total} merges", stamp(), stage.label());
+                    return;
+                }
                 let pb = ProgressBar::new(total as u64);
                 pb.set_style(
                     ProgressStyle::with_template("  {msg} [{bar:40}] {pos}/{len} merges ({elapsed})")
@@ -532,7 +585,25 @@ impl Reporter for Progress {
                 pb.set_message(stage.label());
                 self.bar = Some(pb);
             }
-            Event::MergeProgress { done, .. } => {
+            Event::MergeProgress { stage, done, total } => {
+                if plain() {
+                    // a line every 30 s (or at the end): merges done, rate, ETA
+                    let due = self.last_report.is_none_or(|t| t.elapsed().as_secs() >= 30) || done == total;
+                    if due && !self.quiet {
+                        self.last_report = Some(Instant::now());
+                        let secs = self.loop_start.map_or(0.0, |t| t.elapsed().as_secs_f64());
+                        let rate = if secs > 0.0 { done as f64 / secs } else { 0.0 };
+                        let eta =
+                            if rate > 0.0 { (total.saturating_sub(done)) as f64 / rate } else { f64::NAN };
+                        eprintln!(
+                            "[{}] {}: {done}/{total} merges, {rate:.1}/s, {secs:.0}s elapsed, ~{:.0}s left",
+                            stamp(),
+                            stage.label(),
+                            eta
+                        );
+                    }
+                    return;
+                }
                 if let Some(pb) = &self.bar {
                     pb.set_position(done as u64);
                 }

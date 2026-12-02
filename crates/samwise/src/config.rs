@@ -57,6 +57,8 @@ pub struct TrainSpec {
     pub max_token_length: Option<usize>,
     pub max_superword_words: Option<usize>,
     pub pad_to_multiple_of: Option<usize>,
+    /// Stage 2 (superwords) learns from at most this many MB of the sampled corpus; 0 / unset = all.
+    pub superword_bytes_mb: Option<u64>,
 
     // ── specials ──
     /// Special tokens in id order. Replaces the defaults.
@@ -138,6 +140,7 @@ impl TrainSpec {
             max_token_length,
             max_superword_words,
             pad_to_multiple_of,
+            superword_bytes_mb,
             special_tokens,
             specials_file,
             bos,
@@ -197,6 +200,10 @@ impl TrainSpec {
         if let Some(v) = self.max_superword_words {
             config.max_superword_words = v;
         }
+        if let Some(v) = self.superword_bytes_mb {
+            config.superword_bytes_mb = v;
+        }
+        config.superword_seed = load.seed;
         if let Some(v) = self.pad_to_multiple_of {
             config.pad_to_multiple_of = v;
         }

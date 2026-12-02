@@ -68,6 +68,14 @@ pub struct TrainConfig {
     pub superword_regex: String,
     /// Optional Jinja chat template to carry in the model.
     pub chat_template: Option<String>,
+    /// Stage 2 learns superwords from at most this many MB of the (already
+    /// sampled) corpus; 0 = all of it. The superword merge loop is serial and
+    /// its cost grows with the number of *unique* multi-word chunks, which is
+    /// roughly linear in corpus bytes (almost every clause is unique), while the
+    /// ranking of frequent phrases stabilises after a couple of GB. Default 0.
+    pub superword_bytes_mb: u64,
+    /// Seed for the stage-2 sub-sample (a seeded shuffle of the documents).
+    pub superword_seed: u64,
 }
 
 impl Default for TrainConfig {
@@ -89,6 +97,8 @@ impl Default for TrainConfig {
             subword_regex: pretok::SUBWORD_REGEX.into(),
             superword_regex: pretok::SUPERWORD_REGEX.into(),
             chat_template: None,
+            superword_bytes_mb: 0,
+            superword_seed: 42,
         }
     }
 }
@@ -234,6 +244,7 @@ pub fn train(cfg: &TrainConfig, texts: Vec<String>, reporter: &mut dyn Reporter)
     // target, which is what a `transition` below 1.0 asks for.
     let merges2 = if t < bpe_target && vocab.len() < bpe_target {
         let bpe1 = build_bpe(&vocab, &merges1)?;
+        let texts = subsample_for_superwords(texts, cfg.superword_bytes_mb, cfg.superword_seed, reporter);
         let chunk_counts = corpus::count_chunks(&texts, &seq2, &bpe1, reporter);
         drop(texts); // free the corpus before the merge loop
         let words2: Vec<(Vec<u32>, i64)> = chunk_counts.into_iter().collect();
@@ -317,6 +328,52 @@ pub fn train(cfg: &TrainConfig, texts: Vec<String>, reporter: &mut dyn Reporter)
     }
     debug_assert_eq!(model.vocab_size(), total);
     Ok(model)
+}
+
+/// Seeded uniform sub-sample of `texts` down to `max_mb` MB (0 = keep all). Fisher-Yates with a splitmix64
+/// stream so the pick is reproducible without pulling in an RNG crate.
+fn subsample_for_superwords(
+    mut texts: Vec<String>,
+    max_mb: u64,
+    seed: u64,
+    reporter: &mut dyn Reporter,
+) -> Vec<String> {
+    if max_mb == 0 {
+        return texts;
+    }
+    let budget = max_mb.saturating_mul(1_000_000);
+    let total: u64 = texts.iter().map(|t| t.len() as u64).sum();
+    if total <= budget {
+        return texts;
+    }
+    let mut state = seed ^ 0x9E37_79B9_7F4A_7C15;
+    let mut next = move || -> u64 {
+        state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    };
+    for i in (1..texts.len()).rev() {
+        let j = (next() % (i as u64 + 1)) as usize;
+        texts.swap(i, j);
+    }
+    let mut used = 0u64;
+    let mut keep = 0usize;
+    for t in &texts {
+        if used >= budget {
+            break;
+        }
+        used += t.len() as u64;
+        keep += 1;
+    }
+    texts.truncate(keep);
+    reporter.report(Event::Info(format!(
+        "stage 2 (superwords): sub-sampled {keep} docs ({} MB of {} MB, seed {seed}) for the superword merges",
+        used / 1_000_000,
+        total / 1_000_000
+    )));
+    texts
 }
 
 /// Build a BPE model from the current vocab + merge list (string space).
